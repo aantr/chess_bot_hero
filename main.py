@@ -1,21 +1,28 @@
-import math
-import random
 import cv2
 import numpy as np
 import pyautogui  # trigger
 import time
 import chess
 import chess.engine
+import chess.polyglot
+from ast import literal_eval
+from functools import partial
+from pathlib import Path
+from random import choices
 from PIL import ImageGrab
+from tempfile import TemporaryDirectory
 import mss      # trigger
 import threading
-from collections import deque
 
 import chess
 
 from ultralytics import YOLO
 import cv2
 import matplotlib.pyplot as plt
+
+PATRICIA_DIR = Path(__file__).resolve().parent / "patricia"
+PATRICIA_SKILL_LEVEL = 18
+OPENING_BOOK_PATH = PATRICIA_DIR / "witty_alien.bin"
 
 # if fuck i cannot do anything else so i wrote this ma fuck functinon instead of reading docs
 
@@ -99,13 +106,25 @@ def create_board_from_index_array(index_array):
     return chess.Board(fen)
 
 
+def save_board_image(filename, image):
+    board_path = Path(filename)
+    try:
+        # Замена готового PNG требует доступа на запись к папке.
+        with TemporaryDirectory(dir=board_path.parent, prefix=f'.{board_path.stem}-') as directory:
+            temporary_path = Path(directory) / board_path.name
+            if not cv2.imwrite(str(temporary_path), image):
+                raise OSError('OpenCV не записал снимок')
+            temporary_path.replace(board_path)
+    except (OSError, cv2.error) as error:
+        print(f'Не удалось сохранить {board_path}: {error}')
+
+
 class ChessBot:
     def __init__(self):
-        self.board = chess.Board()
         self.engine = None
         self.is_running = False
         self.last_board_state = None
-        self.move_history = deque(maxlen=10)
+        self.unconfirmed_castling_rights = chess.BB_EMPTY
         self.screen_region = None
         self.piece_templates = self.load_piece_templates()
         
@@ -122,14 +141,21 @@ class ChessBot:
             
         return pieces
     
-    def setup_engine(self, engine_path="stockfish/stockfish-macos-universal"):
+    def setup_engine(self, engine_path=PATRICIA_DIR / "patricia"):
         """Настройка шахматного движка"""
+        engine = None
         try:
-            self.engine = chess.engine.SimpleEngine.popen_uci(engine_path)
-        except Exception as e:
-            print(e)
-            print("Stockfish не найден. Установите Stockfish и укажите правильный путь.")
+            engine = chess.engine.SimpleEngine.popen_uci(str(engine_path))
+            engine.configure({"Skill_Level": PATRICIA_SKILL_LEVEL})
+        except (OSError, chess.engine.EngineError, TimeoutError) as error:
+            if engine is not None:
+                engine.close()
             self.engine = None
+            print(f"Не удалось запустить Patricia ({engine_path}): {error}")
+            return
+
+        self.engine = engine
+        print(f"Patricia 5.1, уровень {PATRICIA_SKILL_LEVEL}/21.")
     
     def calibrate_screen(self):
         """Калибровка области экрана с шахматной доской"""
@@ -191,78 +217,114 @@ class ChessBot:
         return binary
     
     def detect_board_state(self, image, who):
+        board, _ = self.recognize_board(image, who)
+        return board
+
+    def recognize_board(self, image, who, *, allow_incomplete=False, model=None, save_images=True):
         """Определение текущего состояния доски"""
-        # Этот метод требует сложной реализации с компьютерным зрением
-        # Упрощенная версия для демонстрации
+        if model is None:
+            model = YOLO('best_chesscom.pt')
+        result, = model.predict(image, verbose=False)
+        if save_images:
+            annotated_image = result.plot()
+            save_board_image('result_board_test.png', annotated_image)
 
+        height, width = image.shape[:2]
+        cell_width = width / 8
+        cell_height = height / 8
+        cells = {}
+        for left, top, right, bottom, confidence, label in result.boxes.data.tolist():
+            row = int((top + bottom) / 2 / cell_height)
+            column = int((left + right) / 2 / cell_width)
+            if not (0 <= row < 8 and 0 <= column < 8):
+                continue
 
-        # Загрузка предобученной модели YOLOv8
-        model = YOLO('best_chesscom.pt')  # yolov8n.pt - самая легкая версия
+            cell = (row, column)
+            if cell not in cells or confidence > cells[cell][0]:
+                cells[cell] = (confidence, int(label))
 
-        results = model.predict(image, verbose=False)
+        if len(cells) != 64 and not allow_incomplete:
+            raise ValueError(
+                f"Распознано {len(cells)} из 64 клеток. "
+                "Убедитесь, что доска целиком видна в откалиброванной области."
+            )
 
-        # Визуализация результатов
-        field = [[None for _ in range(8)] for _ in range(8)]
-        for r in results:
-            im_array = r.plot()  # изображение с bounding boxes
-            cv2.imwrite('result_board_test.png', im_array)
-            
-            centers = []
-            mn = mx = [r.boxes.data[0][0], r.boxes.data[0][1]]
-            mn = mx.copy()
-            for i in r.boxes.data:
-                mn[0] = min(mn[0], i[0])
-                mn[1] = min(mn[1], i[1])
-                mx[0] = max(mx[0], i[2])
-                mx[1] = max(mx[1], i[3])
-            for i in r.boxes.data:
-                centers.append([float((i[0] + i[2]) / 2 - mn[0]) / (mx[0] - mn[0]), float((i[1] + i[3]) / 2 - mn[1]) / (mx[1] - mn[1])])
-                for j in range(2):
-                    centers[-1][j] = math.floor(centers[-1][j] * 8)
-                if (field[centers[-1][1]][centers[-1][0]] is None):
-                    field[centers[-1][1]][centers[-1][0]] = int(i[5])
-            if len(r.boxes.data) < 64:
-                raise ValueError('No field')
-            cv2.imwrite('result_board.png', im_array)
+        field = [[cells.get((row, column), (0, None))[1] for column in range(8)] for row in range(8)]
+        missing = {chess.square(column, 7 - row) for row in range(8) for column in range(8)
+                   if (row, column) not in cells}
+        if save_images and not missing:
+            save_board_image('result_board.png', annotated_image)
         if who == 'b':
             field = rotate_field(field)
-        return create_board_from_index_array(field)
-    
+            missing = {rotate_sq(square) for square in missing}
+        return create_board_from_index_array(field), missing
+
     def find_changes(self, current_state, previous_state):
-        """Поиск изменений на доске"""
-        if not previous_state:
+        """Сопоставляет расположение фигур с результатом легального хода."""
+        visible_position = current_state.board_fen()
+        if previous_state is None or visible_position == previous_state.board_fen():
             return None
-        
-        # Сравнение FEN нотаций для определения хода
-        if current_state.fen() != previous_state.fen():
-            # Анализ различий между состояниями доски
-            
-            current_board = chess.Board(current_state.fen())
-            
-            previous_board = chess.Board(previous_state.fen())
-            
-            # Находим различающиеся ходы
-            print(previous_board.legal_moves, current_board.fen())
-            for move in previous_board.legal_moves:
-                test_board = previous_board.copy()
-                test_board.push(move)
-                if str(test_board) == str(current_board):
-                    return move
-                
-                
+
+        trial = previous_state.copy(stack=False)
+        for move in previous_state.legal_moves:
+            trial.push(move)
+            if trial.board_fen() == visible_position:
+                return move
+            trial.pop()
         return None
-    
-    def get_best_move(self, current_state, time_limit=1.0):
-        """Получение лучшего хода от движка"""
-        if not self.engine:
-            return None
-            
+
+    def get_opening_move(self, current_state, *, from_snapshot=False):
+        """Выбирает легальный ход из дебютной книги Witty Alien."""
         try:
-            result = self.engine.play(current_state, 
-                                    chess.engine.Limit(time=time_limit))
-            return result.move
-        except:
+            with chess.polyglot.open_reader(OPENING_BOOK_PATH) as book:
+                entries = list(book.find_all(current_state))
+                if not entries and from_snapshot:
+                    # Права на рокировку со снимка неизвестны. Проверяем
+                    # возможные права только для поиска по ключу книги.
+                    lookup = current_state.copy(stack=False)
+                    lookup.castling_rights = chess.BB_CORNERS
+                    lookup.castling_rights = lookup.clean_castling_rights()
+                    if lookup.castling_rights != current_state.castling_rights:
+                        entries = [entry for entry in book.find_all(lookup)
+                                   if current_state.is_legal(entry.move)]
+        except (OSError, ValueError) as error:
+            print(f"Не удалось открыть дебютную книгу Witty Alien: {error}")
             return None
+
+        if entries:
+            entry = choices(entries, weights=[entry.weight for entry in entries])[0]
+            return entry.move
+        return None
+
+    def get_best_move(self, current_state, time_limit=1.0, *, from_snapshot=False):
+        """Выбирает ход из дебютной книги или запускает поиск Patricia."""
+        engine = self.engine
+        if engine is None:
+            return None
+
+        book_move = self.get_opening_move(current_state, from_snapshot=from_snapshot)
+        if book_move is not None:
+            print(f"Дебютная книга Witty Alien: {current_state.san(book_move)}")
+            return book_move
+
+        try:
+            result = engine.play(current_state, chess.engine.Limit(time=time_limit))
+        except chess.engine.EngineTerminatedError as error:
+            if self.engine is engine:
+                engine.close()
+                self.engine = None
+                print(f"Patricia завершилась: {error}")
+            return None
+        except TimeoutError:
+            print("Patricia не ответила вовремя.")
+            return None
+        except chess.engine.EngineError as error:
+            print(f"Ошибка Patricia: {error}")
+            return None
+
+        if result.move is None:
+            print("Patricia не вернула ход.")
+        return result.move
     
     def execute_move(self, move, who):
         """Выполнение хода на экране"""
@@ -311,78 +373,71 @@ class ChessBot:
     
     def monitor_opponent_move(self, who):
         """Мониторинг ходов противника"""
-        check_interval = 0.5  # Проверка каждые 0.5 секунд
-        delay_before_move = [0, 0]
-        
         while self.is_running:
             try:
-                # Захват текущего состояния доски
-                current_image = self.capture_board()
-                
-                if current_image is None:
-                    time.sleep(check_interval)
-                    continue
-                
-                current_state = self.detect_board_state(current_image, who)
+                image = self.capture_board()
+                if image is not None:
+                    self.update_game(self.detect_board_state(image, who), who)
+            except Exception as error:
+                print(f"Ошибка в мониторинге: {error}")
+            time.sleep(0.5)
 
-                if self.last_board_state is None:
-                    self.last_board_state = current_state
-                if who == 'b':
-                    current_state = chess.Board(change_fen_turn(current_state.fen(), 'b'))
-                    self.last_board_state = chess.Board(change_fen_turn(self.last_board_state.fen(), 'w'))
-                else:
-                    current_state = chess.Board(change_fen_turn(current_state.fen(), 'w'))
-                    self.last_board_state = chess.Board(change_fen_turn(self.last_board_state.fen(), 'b'))
-               
-                # print(current_state)
-                # print(f"\nFEN: {current_state.fen()}")
+    def update_game(self, snapshot, who):
+        """Сверяет снимок с партией, сохраняя права на рокировку между ходами."""
+        our_color = who == 'w'
+        board = self.last_board_state
+        if board is None:
+            if snapshot.board_fen() == chess.STARTING_BOARD_FEN:
+                board = chess.Board()
+            else:
+                board = snapshot.copy(stack=False)
+                board.turn = our_color
+                if board.status() == chess.STATUS_OPPOSITE_CHECK:
+                    board.turn = not our_color
+                if not board.is_valid():
+                    return
 
+                # В середине партии возможные права соперника нужны только
+                # для распознавания уже сделанной рокировки по снимку.
+                board.castling_rights = chess.BB_RANK_8 if our_color else chess.BB_RANK_1
+                board.castling_rights = board.clean_castling_rights()
+                self.unconfirmed_castling_rights = board.castling_rights
+            self.last_board_state = board
+        else:
+            move = self.find_changes(snapshot, board)
+            if move is None:
+                return
+            if board.turn != our_color:
+                print(f"Обнаружен ход противника: {move}")
+            board.push(move)
 
-                # Поиск изменений
-                opponent_move = self.find_changes(current_state, self.last_board_state)
-                if self.last_board_state and current_state.fen() != self.last_board_state.fen():
-                    print(current_state)
-                    print()
-                    print(self.last_board_state)
-                if opponent_move and opponent_move != self.move_history[-1] if self.move_history else True:
-                    print(f"Обнаружен ход противника: {opponent_move}")
-                    
-                    # Обновление доски
-                    self.move_history.append(opponent_move)
-                    
-                    # Ответный ход
-                    if not current_state.is_game_over():
-                        time.sleep(random.uniform(*delay_before_move))
-                        self.make_our_move(current_state, who)
-                
-                self.last_board_state = current_state
-                time.sleep(check_interval)
-                
-            except Exception as e:
-                print(f"Ошибка в мониторинге: {e}")
-                time.sleep(check_interval)
-    
+        if board.turn == our_color and not board.is_game_over():
+            self.make_our_move(board, who)
+
     def make_our_move(self, current_state, who):
         """Выполнение нашего хода"""
         print("Поиск лучшего хода...")
-        best_move = self.get_best_move(current_state)
-        
+        engine_state = current_state
+        if self.unconfirmed_castling_rights:
+            # Движок получает только подтверждённые права на рокировку.
+            engine_state = current_state.copy(stack=False)
+            engine_state.castling_rights &= ~self.unconfirmed_castling_rights
+        from_snapshot = current_state.root().board_fen() != chess.STARTING_BOARD_FEN
+        best_move = self.get_best_move(engine_state, from_snapshot=from_snapshot)
+
         if best_move and best_move in current_state.legal_moves:
             self.execute_move(best_move, who)
             current_state.push(best_move)
-            self.move_history.append(best_move)
             print(f"Сделан ход: {best_move}")
         else:
             print("Не удалось найти допустимый ход")
-    
+
     def calibrate(self):
         self.calibrate_screen()
 
-    def run_single_move(self, who):
-        """Один раз сканирует доску, находит лучший ход и выполняет его"""
-        print("=== Режим одного хода ===")
-
-        # 1. Загрузка области экрана
+    def run_move_session(self, who):
+        """Рассчитывает ход по каждому нажатию Enter."""
+        # Загрузка области экрана
         try:
             with open('screen.txt') as f:
                 self.screen_region = eval(f.read())
@@ -391,72 +446,135 @@ class ChessBot:
             print("Сначала выполните калибровку (пункт 2).")
             return
 
-        # 2. Настройка движка
-        self.setup_engine()
-        if not self.engine:
-            print("Ошибка: шахматный движок недоступен")
+        try:
+            while True:
+                if not input("Enter — рассчитать ход, Ctrl+C — выйти. ").strip():
+                    self.run_single_move(who)
+        except (EOFError, KeyboardInterrupt):
+            print("\nВыход из режима расчёта хода.")
+        finally:
+            engine = self.engine
+            self.engine = None
+            if engine is not None:
+                try:
+                    engine.quit()
+                except (chess.engine.EngineError, TimeoutError):
+                    engine.close()
+
+    def run_single_move(self, who):
+        """Считывает текущую позицию и выводит ход движка."""
+        # Захват доски
+        print("Захват доски...")
+        image = self.capture_board()
+        if image is None:
+            print("Не удалось захватить изображение доски")
+            return
+
+        # Распознавание позиции
+        print("Распознавание позиции...")
+        try:
+            state = self.detect_board_state(image, who)
+        except Exception as e:
+            print(f"Ошибка распознавания: {e}")
+            return
+
+        # Выставляем правильную очередь хода
+        turn = 'w' if who == 'w' else 'b'
+        state = chess.Board(change_fen_turn(state.fen(), turn))
+
+        print(f"\nТекущая позиция:\n{state}")
+        print(f"FEN: {state.fen()}")
+        print(f"Ход: {'белые' if turn == 'w' else 'чёрные'}")
+
+        status = state.status()
+        if status != chess.STATUS_VALID:
+            print(f"Распознана недопустимая позиция ({status.name}). Проверьте доску и выбранный цвет.")
+            return
+
+        if state.is_game_over():
+            print("Игра уже окончена.")
+            return
+
+        # Поиск лучшего хода
+        if self.engine is None:
+            self.setup_engine()
+            if self.engine is None:
+                return
+
+        print("\nПоиск лучшего хода...")
+        best_move = self.get_best_move(state, from_snapshot=True)
+
+        if best_move is None:
+            return
+
+        if best_move not in state.legal_moves:
+            print(f"Движок вернул недопустимый ход: {best_move}")
+            return
+
+        # Вывод информации о ходе
+        san = state.san(best_move)
+        print(f"\nЛучший ход: {best_move} ({san})")
+        print(f"  Откуда: {chess.square_name(best_move.from_square)}")
+        print(f"  Куда:   {chess.square_name(best_move.to_square)}")
+        if state.is_capture(best_move):
+            print("  Тип:    взятие")
+        if state.is_castling(best_move):
+            print("  Тип:    рокировка")
+        if best_move.promotion:
+            print(f"  Тип:    превращение в {chess.piece_name(best_move.promotion)}")
+
+        print("Готово.")
+
+    def run_analysis(self):
+        try:
+            self.screen_region = literal_eval(Path('screen.txt').read_text(encoding='utf-8'))
+        except (OSError, ValueError, SyntaxError) as error:
+            print(f"Не удалось загрузить область доски: {error}")
+            print("Сначала выполните калибровку (пункт 2).")
+            return
+
+        print("Оставьте доску видимой в откалиброванной области.")
+        try:
+            turn = input("Чей ход (w — белые, b — чёрные): ").strip().lower()
+            bottom = input("Кто внизу доски (w/b, Enter — белые): ").strip().lower() or 'w'
+        except (EOFError, KeyboardInterrupt):
+            return
+        if turn not in ('w', 'b') or bottom not in ('w', 'b'):
+            print("Укажите w для белых или b для чёрных.")
             return
 
         try:
-            # 3. Захват доски
-            print("Захват доски...")
-            image = self.capture_board()
-            if image is None:
-                print("Не удалось захватить изображение доски")
-                return
+            read_position = partial(self.read_analysis_position, bottom=bottom, model=YOLO('best_chesscom.pt'))
+            board, missing = read_position(self.capture_board(), turn == 'w')
+        except Exception as error:
+            print(f"Не удалось распознать доску: {error}")
+            return
 
-            # 4. Распознавание позиции
-            print("Распознавание позиции...")
-            try:
-                state = self.detect_board_state(image, who)
-            except Exception as e:
-                print(f"Ошибка распознавания: {e}")
-                return
+        from game_analysis import show_analysis
 
-            # 5. Выставляем правильную очередь хода
-            turn = 'w' if who == 'w' else 'b'
-            state = chess.Board(change_fen_turn(state.fen(), turn))
-
-            print(f"\nТекущая позиция:\n{state}")
-            print(f"FEN: {state.fen()}")
-            print(f"Ход: {'белые' if turn == 'w' else 'чёрные'}")
-
-            if state.is_game_over():
-                print("Игра уже окончена.")
-                return
-
-            # 6. Поиск лучшего хода
-            print("\nПоиск лучшего хода...")
-            best_move = self.get_best_move(state)
-
-            if best_move is None:
-                print("Не удалось найти ход")
-                return
-
-            if best_move not in state.legal_moves:
-                print(f"Движок вернул недопустимый ход: {best_move}")
-                return
-
-            # 7. Вывод информации о ходе
-            san = state.san(best_move)
-            print(f"\nЛучший ход: {best_move} ({san})")
-            print(f"  Откуда: {chess.square_name(best_move.from_square)}")
-            print(f"  Куда:   {chess.square_name(best_move.to_square)}")
-            if state.is_capture(best_move):
-                print("  Тип:    взятие")
-            if state.is_castling(best_move):
-                print("  Тип:    рокировка")
-            if best_move.promotion:
-                print(f"  Тип:    превращение в {chess.piece_name(best_move.promotion)}")
-
-            # 8. Выполнение хода
-            # print("\nВыполнение хода...")
-            # self.execute_move(best_move, who)
-            print("Готово.")
+        engine_path = Path(__file__).resolve().parent / 'stockfish' / 'stockfish-macos-universal'
+        try:
+            self.setup_engine()
+            show_analysis(board, bottom == 'w', engine_path, missing,
+                          capture=self.capture_board, read_position=read_position,
+                          match_move=self.find_changes, screen_region=self.screen_region,
+                          find_patricia_move=self.get_best_move if self.engine is not None else None)
+        except (OSError, chess.engine.EngineError, TimeoutError) as error:
+            print(f"Не удалось запустить анализ: {error}")
         finally:
-            if self.engine:
-                self.engine.quit()
-                self.engine = None
+            engine, self.engine = self.engine, None
+            if engine is not None:
+                engine.close()
+
+    def read_analysis_position(self, image, white_to_move, *, bottom, model, save_images=True):
+        if image is None:
+            raise ValueError("Не удалось захватить изображение доски.")
+        board, missing = self.recognize_board(image, bottom, allow_incomplete=True,
+                                              model=model, save_images=save_images)
+        board.turn = white_to_move
+        board.castling_rights = chess.BB_CORNERS
+        board.castling_rights = board.clean_castling_rights()
+        return board, missing
 
     def start(self, who):
         """Запуск бота"""
@@ -473,6 +591,8 @@ class ChessBot:
             print("Ошибка: шахматный движок не доступен")
             return
         
+        self.last_board_state = None
+        self.unconfirmed_castling_rights = chess.BB_EMPTY
         self.is_running = True
         
         # Запуск мониторинга в отдельном потоке
@@ -501,8 +621,9 @@ def main():
     print("Шахматный бот")
     print("1. Запустить бота")
     print("2. Калибровка")
-    print("3. Один ход")
-    print("4. Выход")
+    print("3. Ход движка по Enter")
+    print("4. Анализ партии")
+    print("5. Выход")
 
     choice = input("Выберите опцию: ").strip()
 
@@ -513,7 +634,9 @@ def main():
         bot.calibrate()
     elif choice == "3":
         who_moves = 'w' if input('who moves (w/b): ').strip().lower() == 'w' else 'b'
-        bot.run_single_move(who_moves)
+        bot.run_move_session(who_moves)
+    elif choice == "4":
+        bot.run_analysis()
     else:
         print("Выход")
 
