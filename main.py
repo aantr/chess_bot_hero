@@ -20,6 +20,9 @@ from ultralytics import YOLO
 import cv2
 import matplotlib.pyplot as plt
 
+CHESS_MODEL_PATH = Path(__file__).with_name("best_chess_background.pt")
+CHESS_MODEL_IMAGE_SIZE = 512
+CHESS_MODEL_CONFIDENCE = 0.12
 PATRICIA_DIR = Path(__file__).resolve().parent / "patricia"
 PATRICIA_SKILL_LEVEL = 18
 OPENING_BOOK_PATH = PATRICIA_DIR / "witty_alien.bin"
@@ -122,6 +125,7 @@ def save_board_image(filename, image):
 class ChessBot:
     def __init__(self):
         self.engine = None
+        self.board_model = None
         self.is_running = False
         self.last_board_state = None
         self.unconfirmed_castling_rights = chess.BB_EMPTY
@@ -223,8 +227,11 @@ class ChessBot:
     def recognize_board(self, image, who, *, allow_incomplete=False, model=None, save_images=True):
         """Определение текущего состояния доски"""
         if model is None:
-            model = YOLO('best_chesscom.pt')
-        result, = model.predict(image, verbose=False)
+            if self.board_model is None:
+                self.board_model = YOLO(str(CHESS_MODEL_PATH))
+            model = self.board_model
+        result, = model.predict(image, imgsz=CHESS_MODEL_IMAGE_SIZE,
+                                conf=CHESS_MODEL_CONFIDENCE, verbose=False)
         if save_images:
             annotated_image = result.plot()
             save_board_image('result_board_test.png', annotated_image)
@@ -544,7 +551,7 @@ class ChessBot:
             return
 
         try:
-            read_position = partial(self.read_analysis_position, bottom=bottom, model=YOLO('best_chesscom.pt'))
+            read_position = partial(self.read_analysis_position, bottom=bottom)
             board, missing = read_position(self.capture_board(), turn == 'w')
         except Exception as error:
             print(f"Не удалось распознать доску: {error}")
@@ -566,7 +573,7 @@ class ChessBot:
             if engine is not None:
                 engine.close()
 
-    def read_analysis_position(self, image, white_to_move, *, bottom, model, save_images=True):
+    def read_analysis_position(self, image, white_to_move, *, bottom, model=None, save_images=True):
         if image is None:
             raise ValueError("Не удалось захватить изображение доски.")
         board, missing = self.recognize_board(image, bottom, allow_incomplete=True,
